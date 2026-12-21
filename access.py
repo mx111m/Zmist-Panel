@@ -15,6 +15,7 @@ class AccessStore:
                 CREATE TABLE IF NOT EXISTS invitations (
                     digest TEXT PRIMARY KEY,
                     expires_at INTEGER NOT NULL,
+                    telegram_id INTEGER,
                     used_by INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS members (
@@ -23,16 +24,26 @@ class AccessStore:
                 );
             """)
 
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            columns = {column[1] for column in db.execute("PRAGMA table_info(invitations)")}
+            if "telegram_id" not in columns:
+                db.execute("ALTER TABLE invitations ADD COLUMN telegram_id INTEGER")
+
     def connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=5)
 
-    def issue_code(self) -> str:
+    def issue_code(self, telegram_id: int) -> str:
         code = secrets.token_urlsafe(18)
         expires_at = int(time.time()) + 24 * 60 * 60
         with closing(self.connect()) as db, db:
             db.execute(
-                "INSERT INTO invitations (digest, expires_at) VALUES (?, ?)",
-                (self.digest(code), expires_at),
+                "DELETE FROM invitations WHERE telegram_id = ? AND used_by IS NULL",
+                (telegram_id,),
+            )
+            db.execute(
+                "INSERT INTO invitations (digest, expires_at, telegram_id) VALUES (?, ?, ?)",
+                (self.digest(code), expires_at, telegram_id),
             )
         return code
 
@@ -51,8 +62,9 @@ class AccessStore:
         with closing(self.connect()) as db, db:
             result = db.execute(
                 """UPDATE invitations SET used_by = ?
-                   WHERE digest = ? AND expires_at > ? AND used_by IS NULL""",
-                (telegram_id, self.digest(code), now),
+                   WHERE digest = ? AND expires_at > ? AND used_by IS NULL
+                     AND telegram_id = ?""",
+                (telegram_id, self.digest(code), now, telegram_id),
             )
             if result.rowcount != 1:
                 return False
