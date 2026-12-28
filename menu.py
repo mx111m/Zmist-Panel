@@ -16,6 +16,7 @@ PAGES = {
     "power": ("⚡ Графіки відключень світла", (
         ("Актуальний графік", "action:power_current"),
         ("Графік на завтра", "action:power_tomorrow"),
+        ("Новий графік", "action:power_new"),
         ("Перевірити зараз", "action:power_check"),
         ("Налаштування", "menu:power_settings"),
     ), HOME),

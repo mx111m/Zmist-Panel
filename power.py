@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -11,12 +12,14 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+    BufferedInputFile, CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup,
     InputMediaPhoto, Message,
 )
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from power_source import schedule_photo
+
+CHECK_INTERVAL_SECONDS = 45
 
 MONTHS = (
     "січня", "лютого", "березня", "квітня", "травня", "червня",
@@ -36,6 +39,46 @@ def post_link(chat, message_id):
     if chat.username:
         return f"https://t.me/{chat.username}/{message_id}"
     return f"https://t.me/c/{str(chat.id).removeprefix('-100')}/{message_id}"
+
+
+def change_message(previous, current):
+    if previous is None or previous.keys() != current.keys():
+        return ""
+    increased, decreased, moved = [], [], []
+    for queue in sorted(current):
+        if previous[queue] == current[queue]:
+            continue
+        old_total = sum(end - start for start, end in previous[queue])
+        new_total = sum(end - start for start, end in current[queue])
+        if new_total > old_total:
+            increased.append(queue)
+        elif new_total < old_total:
+            decreased.append(queue)
+        else:
+            moved.append(queue)
+
+    def targets(queues):
+        word = "черги" if len(queues) == 1 else "черг"
+        return f"{word} {', '.join(queues)}"
+
+    lines = []
+    if increased:
+        lines.append(f"🔴 Збільшили час відключень для {targets(increased)}.")
+    if decreased:
+        if increased:
+            lines.append(f"Для {targets(decreased)} зменшили.")
+        else:
+            lines.append(f"🟢 Зменшили відключення для {targets(decreased)}.")
+    if moved:
+        if lines:
+            lines.append(f"Для {targets(moved)} змінили години відключень.")
+        else:
+            lines.append(f"🟡 Змінили години відключень для {targets(moved)}.")
+    return " ".join(lines)
+
+
+LINK_PROMPT_PREFIX = "Надішліть посилання на допис із графіком на "
+LINK_PATTERN = r"https://t\.me/(?:c/([0-9]{1,13})|([A-Za-z0-9_]+))/([1-9][0-9]{0,9})/?"
 
 
 class Power:
@@ -58,6 +101,12 @@ class Power:
                 CREATE TABLE IF NOT EXISTS power_previews (
                     day TEXT PRIMARY KEY, notified_hash TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS power_schedule_windows (
+                    day TEXT PRIMARY KEY, windows TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS power_pending_changes (
+                    day TEXT PRIMARY KEY, message TEXT NOT NULL
+                );
             """)
 
     def enabled(self, name):
@@ -78,12 +127,64 @@ class Power:
                 (day.isoformat(),),
             ).fetchone()
 
-    def save_post(self, day, chat_id, message_id, digest=None):
+    def save_post(self, day, chat_id, message_id, digest=None, windows=None, notice=""):
+        key = day.isoformat()
         with closing(self.store.connect()) as db, db:
             db.execute(
                 "INSERT OR REPLACE INTO power_posts VALUES (?, ?, ?, ?)",
-                (day.isoformat(), chat_id, message_id, digest),
+                (key, chat_id, message_id, digest),
             )
+            if windows is None:
+                db.execute("DELETE FROM power_schedule_windows WHERE day = ?", (key,))
+                db.execute("DELETE FROM power_pending_changes WHERE day = ?", (key,))
+                db.execute("DELETE FROM power_previews WHERE day = ?", (key,))
+            else:
+                db.execute("INSERT OR REPLACE INTO power_schedule_windows VALUES (?, ?)",
+                           (key, json.dumps(windows)))
+            if notice:
+                db.execute("INSERT OR REPLACE INTO power_pending_changes VALUES (?, ?)", (key, notice))
+
+    def published_windows(self, day):
+        with closing(self.store.connect()) as db:
+            row = db.execute("SELECT windows FROM power_schedule_windows WHERE day = ?",
+                             (day.isoformat(),)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    async def send_pending(self, bot, day, chat_id):
+        key = day.isoformat()
+        with closing(self.store.connect()) as db:
+            row = db.execute("SELECT message FROM power_pending_changes WHERE day = ?", (key,)).fetchone()
+        if row:
+            await bot.send_message(chat_id, row[0])
+            with closing(self.store.connect()) as db, db:
+                db.execute("DELETE FROM power_pending_changes WHERE day = ?", (key,))
+
+    async def bind_post(self, bot, day, url):
+        match = re.fullmatch(LINK_PATTERN, url)
+        if not match or (day - kyiv_day()).days not in (0, 1):
+            raise ValueError("Потрібне посилання Telegram на допис і дата на сьогодні або завтра.")
+        async with self.lock:
+            chat = await self.channel_chat(bot)
+            internal, username, message_id_text = match.groups()
+            if internal:
+                matches = str(chat.id) == f"-100{internal}"
+            else:
+                matches = bool(chat.username and chat.username.casefold() == username.casefold())
+            if not matches:
+                raise ValueError("Посилання веде в інший канал.")
+            message_id = int(message_id_text)
+            current = self.stored_post(day)
+            if current and current[:2] == (chat.id, message_id):
+                return
+            with closing(self.store.connect()) as db:
+                other_day = db.execute(
+                    "SELECT day FROM power_posts WHERE chat_id = ? AND message_id = ? AND day != ?",
+                    (chat.id, message_id, day.isoformat()),
+                ).fetchone()
+            if other_day:
+                raise ValueError("Цей допис уже прив’язано до графіка на іншу дату.")
+            # існування допису Telegram перевірить під час першої заміни фото
+            self.save_post(day, chat.id, message_id)
 
     async def channel_chat(self, bot):
         if not self.channel:
@@ -107,32 +208,38 @@ class Power:
     async def update(self, bot, day, photo, *, publish=False):
         # The date is the key. A message published for tomorrow keeps its ID after midnight.
         target = self.stored_post(day)
-        digest = sha256(photo).hexdigest()
+        digest = sha256(photo.image).hexdigest()
         chat = await self.channel_chat(bot)
         if target:
             chat_id, message_id, published_hash = target
             if chat_id != chat.id:
                 raise ValueError("Пост прив’язаний до іншого каналу. Прив’яжіть його повторно.")
-            if digest == published_hash:
+            await self.send_pending(bot, day, chat_id)
+            previous = self.published_windows(day)
+            if digest == published_hash and previous == photo.windows:
                 return f"Графік без змін\n{post_link(chat, message_id)}"
-            try:
-                await bot.edit_message_media(
-                    chat_id=chat_id, message_id=message_id,
-                    media=InputMediaPhoto(
-                        media=BufferedInputFile(photo, "grafik.png"), caption=caption(day),
-                    ),
-                )
-            except TelegramBadRequest as exc:
-                if "message is not modified" not in str(exc).lower():
-                    raise
-            self.save_post(day, chat_id, message_id, digest)
-            return f"Фото оновлено\n{post_link(chat, message_id)}"
+            notice = change_message(previous, photo.windows)
+            if digest != published_hash:
+                try:
+                    await bot.edit_message_media(
+                        chat_id=chat_id, message_id=message_id,
+                        media=InputMediaPhoto(
+                            media=BufferedInputFile(photo.image, "grafik.png"), caption=caption(day),
+                        ),
+                    )
+                except TelegramBadRequest as exc:
+                    if "message is not modified" not in str(exc).lower():
+                        raise
+            # спочатку зберігаємо зміну, щоб повідомлення можна було повторити після збою
+            self.save_post(day, chat_id, message_id, digest, photo.windows, notice)
+            await self.send_pending(bot, day, chat_id)
+            return f"Версію графіка збережено\n{post_link(chat, message_id)}"
         if not publish:
             raise ValueError("На цю дату ще немає прив’язаного поста.")
         post = await bot.send_photo(
-            chat.id, BufferedInputFile(photo, "grafik.png"), caption=caption(day)
+            chat.id, BufferedInputFile(photo.image, "grafik.png"), caption=caption(day)
         )
-        self.save_post(day, chat.id, post.message_id, digest)
+        self.save_post(day, chat.id, post.message_id, digest, photo.windows)
         return f"Графік опубліковано\n{post_link(chat, post.message_id)}"
 
     async def preview(self, bot, chat_id, day, photo):
@@ -144,8 +251,10 @@ class Power:
             buttons.append([InlineKeyboardButton(
                 text="Опублікуємо самі", callback_data=f"power:help:{key}",
             )])
+        notice = change_message(self.published_windows(day), photo.windows)
+        preview_caption = f"{caption(day)}\n\n{notice}" if notice else caption(day)
         await bot.send_photo(
-            chat_id, BufferedInputFile(photo, "grafik.png"), caption=caption(day),
+            chat_id, BufferedInputFile(photo.image, "grafik.png"), caption=preview_caption,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
 
@@ -156,13 +265,26 @@ class Power:
             today = kyiv_day()
             for day in (today, today + timedelta(days=1)):
                 try:
+                    existing = self.stored_post(day)
+                    if existing:
+                        with closing(self.store.connect()) as db:
+                            pending = db.execute("SELECT 1 FROM power_pending_changes WHERE day = ?",
+                                                 (day.isoformat(),)).fetchone()
+                        if pending:
+                            chat = await self.channel_chat(bot)
+                            if chat.id == existing[0]:
+                                await self.send_pending(bot, day, chat.id)
                     photo = await self.photo(day)
                     if photo is None:
                         continue
-                    digest = sha256(photo).hexdigest()
-                    existing = self.stored_post(day)
+                    digest = sha256(photo.image).hexdigest()
+                    previous = self.published_windows(day)
                     if existing and existing[2] == digest:
-                        continue
+                        if previous is None:
+                            self.save_post(day, *existing, windows=photo.windows)
+                            continue
+                        if previous == photo.windows:
+                            continue
                     if existing and self.enabled("auto"):
                         await self.update(bot, day, photo)
                         continue
@@ -171,20 +293,23 @@ class Power:
                             "SELECT notified_hash FROM power_previews WHERE day = ?",
                             (day.isoformat(),),
                         ).fetchone()
-                    if not row or row[0] != digest:
+                    version = sha256(photo.image + json.dumps(photo.windows, sort_keys=True).encode()).hexdigest()
+                    if not row or row[0] != version:
                         await self.preview(bot, self.admin_id, day, photo)
                         with closing(self.store.connect()) as db, db:
                             db.execute(
                                 "INSERT OR REPLACE INTO power_previews VALUES (?, ?)",
-                                (day.isoformat(), digest),
+                                (day.isoformat(), version),
                             )
                 except (RuntimeError, ValueError, TelegramAPIError):
                     logging.exception("Перевірка графіка на %s не вдалася", day)
 
     async def monitor(self, bot):
+        loop = asyncio.get_running_loop()
         while True:
+            started = loop.time()
             await self.check(bot)
-            await asyncio.sleep(300)
+            await asyncio.sleep(max(1, CHECK_INTERVAL_SECONDS - (loop.time() - started)))
 
     def router(self):
         router = Router()
@@ -193,29 +318,30 @@ class Power:
         async def link(message: Message, bot: Bot):
             if not message.from_user or message.from_user.id != self.admin_id:
                 return
+            fields = (message.text or "").split()
+            if len(fields) != 3:
+                await message.answer("Прив’язка: /power_link РРРР-ММ-ДД https://t.me/канал/123")
+                return
             try:
-                _, date_text, url = (message.text or "").split()
+                day = date.fromisoformat(fields[1])
+            except ValueError:
+                await message.answer("Вкажіть дату у форматі РРРР-ММ-ДД.")
+                return
+            await self.link_reply(message, bot, day, fields[2])
+
+        @router.message(F.chat.type == "private", F.reply_to_message.text.startswith(LINK_PROMPT_PREFIX), F.text)
+        async def link_from_reply(message: Message, bot: Bot):
+            if not message.from_user or message.from_user.id != self.admin_id:
+                return
+            prompt = message.reply_to_message
+            if not prompt or not prompt.from_user or prompt.from_user.id != bot.id:
+                return
+            date_text = (prompt.text or "").removeprefix(LINK_PROMPT_PREFIX).removesuffix(".")
+            try:
                 day = date.fromisoformat(date_text)
-                match = re.fullmatch(r"https://t\.me/(?:c/([0-9]+)|([A-Za-z0-9_]+))/([1-9][0-9]*)/?", url)
-                if not match or (day - kyiv_day()).days not in (0, 1):
-                    raise ValueError("Вкажіть дату на сьогодні або завтра й посилання на пост.")
-                async with self.lock:
-                    chat = await self.channel_chat(bot)
-                    internal, username, message_id = match.groups()
-                    matches = (
-                        str(chat.id) == f"-100{internal}" if internal
-                        else bool(chat.username and chat.username.lower() == username.lower())
-                    )
-                    if not matches:
-                        raise ValueError("Посилання веде в інший канал.")
-                    self.save_post(day, chat.id, int(message_id))
-                    # Telegram verifies the target message on the first actual edit.
-                await message.answer(f"Збережено пост на {day:%d.%m.%Y}.")
-            except (ValueError, TelegramAPIError):
-                await message.answer(
-                    "Прив’язка: /power_link РРРР-ММ-ДД https://t.me/канал/123\n"
-                    "Використайте сьогоднішню або завтрашню дату та налаштований канал."
-                )
+            except ValueError:
+                return
+            await self.link_reply(message, bot, day, message.text.strip())
 
         @router.callback_query(F.data.regexp(r"^power:(apply|help):[0-9-]{10}$"))
         async def apply(callback: CallbackQuery, bot: Bot):
@@ -227,7 +353,9 @@ class Power:
             _, action, day_text = callback.data.split(":")
             await callback.answer()
             if action == "help":
-                await message.answer(f"Після публікації надішліть /power_link {day_text} ПОСИЛАННЯ")
+                await message.answer(f"{LINK_PROMPT_PREFIX}{day_text}.", reply_markup=ForceReply(
+                    input_field_placeholder="https://t.me/канал/123",
+                ))
                 return
             try:
                 async with self.lock:
@@ -247,14 +375,38 @@ class Power:
 
         return router
 
+    async def link_reply(self, message, bot, day, url):
+        try:
+            await self.bind_post(bot, day, url)
+        except ValueError as exc:
+            await message.answer(str(exc))
+        except TelegramAPIError:
+            logging.exception("Не вдалося перевірити канал графіків")
+            await message.answer("Не вдалося перевірити канал у Telegram.")
+        else:
+            await message.answer(f"Збережено допис на {day:%d.%m.%Y}. Бот оновлюватиме його за цією датою.")
+
     async def menu_action(self, callback, message):
         action = callback.data
         if action not in {
             "action:power_current", "action:power_tomorrow", "action:power_check",
             "action:power_status", "action:power_monitor_on", "action:power_monitor_off",
+            "action:power_new",
             "action:power_autopost_on", "action:power_autopost_off",
         }:
             return False
+        if action == "action:power_new":
+            if callback.from_user.id != self.admin_id:
+                await callback.answer("Лише для адміністратора.", show_alert=True)
+                return True
+            await callback.answer()
+            today = kyiv_day()
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Сьогодні", callback_data=f"power:help:{today.isoformat()}")],
+                [InlineKeyboardButton(text="Завтра", callback_data=f"power:help:{(today + timedelta(days=1)).isoformat()}")],
+            ])
+            await message.answer("На яку дату опубліковано новий графік?", reply_markup=keyboard)
+            return True
         if action == "action:power_status":
             await callback.answer()
             monitor = "увімкнено" if self.enabled("monitor") else "вимкнено"

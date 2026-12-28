@@ -10,6 +10,7 @@ from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage, S
 from access import AccessStore
 from bot import create_dispatcher
 from power import Power
+from power_source import SchedulePhoto
 
 
 class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
@@ -110,7 +111,7 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         self.power.set_enabled("monitor", True)
         self.power.save_post(date(2026, 12, 21), -100123, 456)
         with patch("power.kyiv_day", return_value=date(2026, 12, 21)):
-            with patch.object(self.power, "photo", return_value=b"simulated image") as photo:
+            with patch.object(self.power, "photo", return_value=SchedulePhoto(b"simulated image", {})) as photo:
                 _, preview = await self.click(self.editor, "action:power_tomorrow")
         photo.assert_awaited_once_with(date(2026, 12, 22))
         self.assertIsInstance(preview, SendPhoto)
