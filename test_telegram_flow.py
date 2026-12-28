@@ -1,13 +1,15 @@
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
 from aiogram import Bot
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage, SendPhoto
 
 from access import AccessStore
 from bot import create_dispatcher
+from power import Power
 
 
 class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
@@ -20,7 +22,8 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         self.store = AccessStore(Path(directory.name) / "test.sqlite")
         self.bot = Bot("42:local_test_only")
         self.addAsyncCleanup(self.bot.session.close)
-        self.dispatcher = create_dispatcher(self.store, self.admin)
+        self.power = Power(self.store, self.admin)
+        self.dispatcher = create_dispatcher(self.store, self.admin, self.power)
         self.update_id = 0
         self.api = self.enterContext(
             patch.object(self.bot.session, "make_request", return_value=True)
@@ -92,6 +95,28 @@ class TelegramFlowTests(unittest.IsolatedAsyncioTestCase):
         self.dispatcher = create_dispatcher(AccessStore(self.store.path), self.admin)
         [home] = await self.feed(message=self.message(self.editor, "/start"))
         self.assertIn("Доступ підтверджено", home.text)
+
+    async def test_disabled_schedule_skips_source(self):
+        code = self.store.issue_code(self.editor)
+        self.assertTrue(self.store.redeem(code, self.editor))
+        with patch.object(self.power, "photo") as photo:
+            _, reply = await self.click(self.editor, "action:power_current")
+        photo.assert_not_called()
+        self.assertEqual(reply.text, "Функцію графіків вимкнено.")
+
+    async def test_schedule_tomorrow_sends_photo_and_publish_button(self):
+        code = self.store.issue_code(self.editor)
+        self.assertTrue(self.store.redeem(code, self.editor))
+        self.power.set_enabled("monitor", True)
+        self.power.save_post(date(2026, 12, 21), -100123, 456)
+        with patch("power.kyiv_day", return_value=date(2026, 12, 21)):
+            with patch.object(self.power, "photo", return_value=b"simulated image") as photo:
+                _, preview = await self.click(self.editor, "action:power_tomorrow")
+        photo.assert_awaited_once_with(date(2026, 12, 22))
+        self.assertIsInstance(preview, SendPhoto)
+        self.assertEqual(preview.chat_id, self.editor)
+        buttons = [row[0].callback_data for row in preview.reply_markup.inline_keyboard]
+        self.assertEqual(buttons, ["power:apply:2026-12-22", "power:help:2026-12-22"])
 
     async def asyncTearDown(self):
         await self.dispatcher.storage.close()
