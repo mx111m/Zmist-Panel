@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
 from aiogram.methods import GetChat
-from aiogram.types import ForceReply
+from aiogram.types import ForceReply, ReplyParameters
 
 from access import AccessStore
 from bot import create_dispatcher
@@ -60,7 +60,9 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         self.bot.edit_message_media.assert_awaited_once()
         self.assertEqual(self.bot.edit_message_media.await_args.kwargs["message_id"], 55)
         self.bot.send_message.assert_awaited_once_with(
-            self.chat.id, "🔴 Збільшили час відключень для черги 1.1.")
+            self.chat.id, "🔴 Збільшили час відключень для черги 1.1.",
+            reply_parameters=ReplyParameters(message_id=55, allow_sending_without_reply=False),
+        )
         self.assertEqual(Power(self.store, 101).published_windows(self.day), self.after.windows)
 
     async def test_retry_notice_after_telegram_failure(self):

@@ -14,7 +14,7 @@ from aiogram.filters import Command
 from aiogram.types import (
     BufferedInputFile, CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup,
     InputMediaPhoto, KeyboardButton, KeyboardButtonRequestChat, Message,
-    ReplyKeyboardMarkup, ReplyKeyboardRemove,
+    ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters,
 )
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
@@ -205,12 +205,15 @@ class Power:
                              (day.isoformat(),)).fetchone()
         return json.loads(row[0]) if row else None
 
-    async def send_pending(self, bot, day, chat_id):
+    async def send_pending(self, bot, day, chat_id, message_id):
         key = day.isoformat()
         with closing(self.store.connect()) as db:
             row = db.execute("SELECT message FROM power_pending_changes WHERE day = ?", (key,)).fetchone()
         if row:
-            await bot.send_message(chat_id, row[0])
+            await bot.send_message(
+                chat_id, row[0],
+                reply_parameters=ReplyParameters(message_id=message_id, allow_sending_without_reply=False),
+            )
             with closing(self.store.connect()) as db, db:
                 db.execute("DELETE FROM power_pending_changes WHERE day = ?", (key,))
 
@@ -269,7 +272,7 @@ class Power:
             chat_id, message_id, published_hash = target
             if chat_id != chat.id:
                 raise ValueError("Пост прив’язаний до іншого каналу. Прив’яжіть його повторно.")
-            await self.send_pending(bot, day, chat_id)
+            await self.send_pending(bot, day, chat_id, message_id)
             previous = self.published_windows(day)
             if digest == published_hash and previous == photo.windows:
                 return f"Графік без змін\n{post_link(chat, message_id)}"
@@ -287,7 +290,7 @@ class Power:
                         raise
             # спочатку зберігаємо зміну, щоб повідомлення можна було повторити після збою
             self.save_post(day, chat_id, message_id, digest, photo.windows, notice)
-            await self.send_pending(bot, day, chat_id)
+            await self.send_pending(bot, day, chat_id, message_id)
             return f"Версію графіка збережено\n{post_link(chat, message_id)}"
         if not publish:
             raise ValueError("На цю дату ще немає прив’язаного поста.")
@@ -328,7 +331,7 @@ class Power:
                         if pending:
                             chat = await self.channel_chat(bot)
                             if chat.id == existing[0]:
-                                await self.send_pending(bot, day, chat.id)
+                                await self.send_pending(bot, day, chat.id, existing[1])
                     photo = await self.photo(day)
                     if photo is None:
                         continue
