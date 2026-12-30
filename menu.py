@@ -12,13 +12,21 @@ PAGES = {
         ("⚡ Графіки відключень світла", "menu:power"),
         ("🛡 Загрози", "menu:alerts"),
         ("📋 Журнал", "menu:log"),
+        ("⚙️ Налаштування", "menu:settings"),
     ), None),
+    "settings": ("⚙️ Налаштування", (
+        ("Додати адміністратора", "action:access_grant"),
+        ("Підключені канали", "menu:power_channels"),
+        ("Налаштування графіків", "menu:power_settings"),
+    ), HOME),
+    "power_channels": ("Підключені канали", (
+        ("Підключити канал", "action:power_channel_connect"),
+    ), "settings"),
     "power": ("⚡ Графіки відключень світла", (
         ("Актуальний графік", "action:power_current"),
         ("Графік на завтра", "action:power_tomorrow"),
         ("Новий графік", "action:power_new"),
         ("Перевірити зараз", "action:power_check"),
-        ("Налаштування", "menu:power_settings"),
     ), HOME),
     "power_settings": ("⚙️ Налаштування графіків", (
         ("Автооновлення постів", "menu:power_autopost"),
@@ -26,7 +34,7 @@ PAGES = {
         ("Увімкнути функцію", "action:power_monitor_on"),
         ("Вимкнути функцію", "action:power_monitor_off"),
         ("Нагадування про старий графік у закріпі", "menu:power_reminder"),
-    ), "power"),
+    ), "settings"),
     "power_autopost": ("⚡ Автооновлення прив’язаних постів", (
         ("Увімкнути", "action:power_autopost_on"),
         ("Вимкнути", "action:power_autopost_off"),

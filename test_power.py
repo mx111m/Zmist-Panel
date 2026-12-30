@@ -11,6 +11,7 @@ from aiogram.types import ForceReply
 
 from access import AccessStore
 from bot import create_dispatcher
+from bot_settings import BotSettings
 from power import Power, change_message
 from power_source import QUEUES, SchedulePhoto, read_windows
 
@@ -86,8 +87,9 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_selects_tomorrow_and_replies_with_link(self):
         admin = 101
-        self.assertTrue(self.store.redeem(self.store.issue_code(admin), admin))
-        dispatcher = create_dispatcher(self.store, admin, self.power)
+        config = self.store.path.with_name(".env")
+        config.write_text(f"ZMIST_ADMIN_IDS={admin}\n",encoding="utf-8")
+        dispatcher = create_dispatcher(self.store, BotSettings(config), self.power)
         self.addAsyncCleanup(dispatcher.storage.close)
         user = {"id": admin, "is_bot": False, "first_name": "Admin"}
         bot_user = {"id": 42, "is_bot": True, "first_name": "Bot"}

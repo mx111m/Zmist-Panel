@@ -22,6 +22,10 @@ class AccessStore:
                     telegram_id INTEGER PRIMARY KEY,
                     joined_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS seen_usernames (
+                    telegram_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE
+                );
             """)
 
         with closing(self.connect()) as db, db:
@@ -52,6 +56,20 @@ class AccessStore:
             return db.execute(
                 "SELECT 1 FROM members WHERE telegram_id = ?", (telegram_id,)
             ).fetchone() is not None
+
+    def remember_username(self, telegram_id: int, username: str | None) -> None:
+        with closing(self.connect()) as db, db:
+            if username:
+                db.execute("INSERT OR REPLACE INTO seen_usernames VALUES (?, ?)",
+                           (telegram_id, username.casefold()))
+            else:
+                db.execute("DELETE FROM seen_usernames WHERE telegram_id = ?", (telegram_id,))
+
+    def id_for_username(self, username: str) -> int | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT telegram_id FROM seen_usernames WHERE username = ?",
+                             (username.casefold(),)).fetchone()
+        return row[0] if row else None
 
     def redeem(self, code: str, telegram_id: int) -> bool:
         if len(code) != 24 or any(

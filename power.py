@@ -13,13 +13,16 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     BufferedInputFile, CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup,
-    InputMediaPhoto, Message,
+    InputMediaPhoto, KeyboardButton, KeyboardButtonRequestChat, Message,
+    ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
+from menu import menu_content
 from power_source import schedule_photo
 
 CHECK_INTERVAL_SECONDS = 45
+CHANNEL_PICKER_ID = 1701
 
 MONTHS = (
     "січня", "лютого", "березня", "квітня", "травня", "червня",
@@ -82,15 +85,21 @@ LINK_PATTERN = r"https://t\.me/(?:c/([0-9]{1,13})|([A-Za-z0-9_]+))/([1-9][0-9]{0
 
 
 class Power:
-    def __init__(self, store, admin_id):
+    def __init__(self, store, admin_id, *, can_manage=None):
         self.store = store
         self.admin_id = admin_id
+        self.can_manage = can_manage or (lambda telegram_id: telegram_id == self.admin_id)
         self.channel = os.getenv("ZMIST_POWER_CHANNEL", "").strip()
         if re.fullmatch(r"-100[0-9]+", self.channel):
             self.channel = int(self.channel)
         self.lock = asyncio.Lock()
         with closing(store.connect()) as db, db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS power_channel (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    chat_id INTEGER NOT NULL,
+                    title TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS power_settings (
                     name TEXT PRIMARY KEY, enabled INTEGER NOT NULL
                 );
@@ -108,6 +117,46 @@ class Power:
                     day TEXT PRIMARY KEY, message TEXT NOT NULL
                 );
             """)
+            configured = db.execute("SELECT chat_id, title FROM power_channel").fetchone()
+        self.channel_title = ""
+        if configured:
+            self.channel, self.channel_title = configured
+
+    def menu_content(self, page):
+        title, keyboard = menu_content(page)
+        if page == "power_channels":
+            current = self.channel_title or self.channel or "канал ще не підключено"
+            return f"{title}\n\nКанал графіків: {current}", keyboard
+        names = {"power_settings": ("monitor", "power_monitor"), "power_autopost": ("auto", "power_autopost")}
+        if page not in names:
+            return title, keyboard
+        name, action = names[page]
+        enabled = self.enabled(name)
+        selected = f"action:{action}_{'on' if enabled else 'off'}"
+        marker = "🟢" if enabled else "🔴"
+        for row in keyboard.inline_keyboard:
+            for button in row:
+                if button.callback_data == selected:
+                    button.text = f"{marker} {button.text}"
+        return title, keyboard
+
+    async def connect_channel(self, bot, reference):
+        chat = await bot.get_chat(reference)
+        if chat.type != "channel":
+            raise ValueError("Виберіть саме канал Telegram.")
+        rights = await bot.get_chat_member(chat.id, bot.id)
+        if rights.status != "creator" and not (
+            rights.status == "administrator" and rights.can_post_messages and rights.can_edit_messages
+        ):
+            raise ValueError("Надайте боту права адміністратора на публікацію й редагування дописів.")
+        async with self.lock:
+            title = chat.title or str(chat.id)
+            with closing(self.store.connect()) as db, db:
+                db.execute("INSERT OR REPLACE INTO power_channel VALUES (1, ?, ?)", (chat.id, title))
+                if self.channel != chat.id:
+                    db.execute("DELETE FROM power_previews")
+            self.channel, self.channel_title = chat.id, title
+        return title
 
     def enabled(self, name):
         with closing(self.store.connect()) as db:
@@ -122,14 +171,20 @@ class Power:
 
     def stored_post(self, day):
         with closing(self.store.connect()) as db:
-            return db.execute(
+            row = db.execute(
                 "SELECT chat_id, message_id, published_hash FROM power_posts WHERE day = ?",
                 (day.isoformat(),),
             ).fetchone()
+        if row and isinstance(self.channel, int) and row[0] != self.channel:
+            return None
+        return row
 
     def save_post(self, day, chat_id, message_id, digest=None, windows=None, notice=""):
         key = day.isoformat()
         with closing(self.store.connect()) as db, db:
+            prior = db.execute("SELECT chat_id, message_id FROM power_posts WHERE day = ?", (key,)).fetchone()
+            if prior != (chat_id, message_id):
+                db.execute("DELETE FROM power_pending_changes WHERE day = ?", (key,))
             db.execute(
                 "INSERT OR REPLACE INTO power_posts VALUES (?, ?, ?, ?)",
                 (key, chat_id, message_id, digest),
@@ -188,7 +243,7 @@ class Power:
 
     async def channel_chat(self, bot):
         if not self.channel:
-            raise ValueError("Вкажіть ZMIST_POWER_CHANNEL у налаштуваннях запуску.")
+            raise ValueError("Підключіть канал у меню «Налаштування».")
         chat = await bot.get_chat(self.channel)
         if chat.type != "channel":
             raise ValueError("ZMIST_POWER_CHANNEL має вказувати на канал.")
@@ -251,7 +306,7 @@ class Power:
             buttons.append([InlineKeyboardButton(
                 text="Опублікуємо самі", callback_data=f"power:help:{key}",
             )])
-        notice = change_message(self.published_windows(day), photo.windows)
+        notice = change_message(self.published_windows(day), photo.windows) if existing else ""
         preview_caption = f"{caption(day)}\n\n{notice}" if notice else caption(day)
         await bot.send_photo(
             chat_id, BufferedInputFile(photo.image, "grafik.png"), caption=preview_caption,
@@ -314,9 +369,29 @@ class Power:
     def router(self):
         router = Router()
 
+        @router.message(F.chat.type == "private", F.chat_shared.request_id == CHANNEL_PICKER_ID)
+        async def channel_shared(message: Message, bot: Bot):
+            if message.from_user and self.can_manage(message.from_user.id):
+                await self.channel_reply(message, bot, message.chat_shared.chat_id)
+
+        @router.message(Command("power_channel"), F.chat.type == "private")
+        async def channel_by_id(message: Message, bot: Bot):
+            if not message.from_user or not self.can_manage(message.from_user.id):
+                return
+            values = (message.text or "").split(maxsplit=1)
+            value = values[1].strip() if len(values) == 2 else ""
+            if re.fullmatch(r"-100[0-9]{1,13}", value):
+                reference = int(value)
+            elif re.fullmatch(r"@[A-Za-z0-9_]{1,32}", value):
+                reference = value
+            else:
+                await message.answer("Вкажіть @нік або ID каналу. Наприклад /power_channel @my_channel")
+                return
+            await self.channel_reply(message, bot, reference)
+
         @router.message(Command("power_link"), F.chat.type == "private")
         async def link(message: Message, bot: Bot):
-            if not message.from_user or message.from_user.id != self.admin_id:
+            if not message.from_user or not self.can_manage(message.from_user.id):
                 return
             fields = (message.text or "").split()
             if len(fields) != 3:
@@ -331,7 +406,7 @@ class Power:
 
         @router.message(F.chat.type == "private", F.reply_to_message.text.startswith(LINK_PROMPT_PREFIX), F.text)
         async def link_from_reply(message: Message, bot: Bot):
-            if not message.from_user or message.from_user.id != self.admin_id:
+            if not message.from_user or not self.can_manage(message.from_user.id):
                 return
             prompt = message.reply_to_message
             if not prompt or not prompt.from_user or prompt.from_user.id != bot.id:
@@ -346,9 +421,9 @@ class Power:
         @router.callback_query(F.data.regexp(r"^power:(apply|help):[0-9-]{10}$"))
         async def apply(callback: CallbackQuery, bot: Bot):
             message = callback.message
-            if (callback.from_user.id != self.admin_id or not isinstance(message, Message)
+            if (not self.can_manage(callback.from_user.id) or not isinstance(message, Message)
                     or message.chat.type != "private"):
-                await callback.answer("Ця дія доступна адміністратору.", show_alert=True)
+                await callback.answer("Спочатку увійдіть через /start.", show_alert=True)
                 return
             _, action, day_text = callback.data.split(":")
             await callback.answer()
@@ -375,6 +450,18 @@ class Power:
 
         return router
 
+    async def channel_reply(self, message, bot, reference):
+        try:
+            title = await self.connect_channel(bot, reference)
+        except ValueError as exc:
+            await message.answer(str(exc), reply_markup=ReplyKeyboardRemove())
+        except TelegramAPIError:
+            await message.answer("Telegram не відкрив канал. Перевірте, чи додано бота як адміністратора.",
+                                 reply_markup=ReplyKeyboardRemove())
+        else:
+            await message.answer(f"Підключено канал «{title}». Тепер можна прив’язати допис із графіком.",
+                                 reply_markup=ReplyKeyboardRemove())
+
     async def link_reply(self, message, bot, day, url):
         try:
             await self.bind_post(bot, day, url)
@@ -391,13 +478,31 @@ class Power:
         if action not in {
             "action:power_current", "action:power_tomorrow", "action:power_check",
             "action:power_status", "action:power_monitor_on", "action:power_monitor_off",
-            "action:power_new",
+            "action:power_new", "action:power_channel_connect",
             "action:power_autopost_on", "action:power_autopost_off",
         }:
             return False
+        if action == "action:power_channel_connect":
+            if not self.can_manage(callback.from_user.id):
+                await callback.answer("Спочатку увійдіть через /start.", show_alert=True)
+                return True
+            await callback.answer()
+            keyboard = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(
+                text="Вибрати канал",
+                request_chat=KeyboardButtonRequestChat(
+                    request_id=CHANNEL_PICKER_ID, chat_is_channel=True, bot_is_member=True,
+                ),
+            )]], resize_keyboard=True, one_time_keyboard=True)
+            await message.answer(
+                "Увага! Якщо бота ще немає в каналі, додайте його як адміністратора. "
+                "Дозвольте йому публікувати й редагувати дописи. "
+                "Потім натисніть «Вибрати канал» і виберіть потрібний канал.",
+                reply_markup=keyboard,
+            )
+            return True
         if action == "action:power_new":
-            if callback.from_user.id != self.admin_id:
-                await callback.answer("Лише для адміністратора.", show_alert=True)
+            if not self.can_manage(callback.from_user.id):
+                await callback.answer("Спочатку увійдіть через /start.", show_alert=True)
                 return True
             await callback.answer()
             today = kyiv_day()
@@ -414,13 +519,21 @@ class Power:
             await message.answer(f"Функція графіків: {monitor}\nАвтооновлення постів: {auto}")
             return True
         if action.endswith(("_on", "_off")):
-            if callback.from_user.id != self.admin_id:
-                await callback.answer("Лише для адміністратора.", show_alert=True)
+            if not self.can_manage(callback.from_user.id):
+                await callback.answer("Спочатку увійдіть через /start.", show_alert=True)
                 return True
             name = "auto" if "autopost" in action else "monitor"
             async with self.lock:
                 self.set_enabled(name, action.endswith("_on"))
-            await callback.answer("Налаштування збережено.", show_alert=True)
+            await callback.answer("Налаштування збережено.")
+            page = "power_autopost" if name == "auto" else "power_settings"
+            _, keyboard = self.menu_content(page)
+            if message.reply_markup != keyboard:
+                try:
+                    await message.edit_reply_markup(reply_markup=keyboard)
+                except TelegramBadRequest as exc:
+                    if "message is not modified" not in str(exc).lower():
+                        raise
             return True
         await callback.answer("Перевіряю джерело…")
         async with self.lock:
