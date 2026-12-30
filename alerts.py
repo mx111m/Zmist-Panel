@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from contextlib import closing
 
@@ -19,8 +20,14 @@ MAX_AGE = 10 * 60
 PAUSE = 20
 
 
-def is_relevant(text):
-    return any(word in text.lower() for word in KEYWORDS)
+LEAVING = r"\b(?:з|із)\s+(?:(?:півночі|півдня|сходу|заходу)\s+)?полтавщини"
+
+
+def relevant_text(text):
+    return "\n".join(
+        line.strip() for line in text.splitlines()
+        if any(word in re.sub(LEAVING, "", line.lower()) for word in KEYWORDS)
+    )
 
 
 def format_post(text):
@@ -72,7 +79,8 @@ class Alerts:
             posts = await fetch_posts()
             with closing(self.store.connect()) as db, db:
                 for post_id, sent_at, text in posts:
-                    if is_relevant(text):
+                    text = relevant_text(text)
+                    if text:
                         db.execute(
                             "INSERT OR IGNORE INTO alerts_posts (post_id, sent_at, text) "
                             "VALUES (?, ?, ?)", (post_id, sent_at, text),

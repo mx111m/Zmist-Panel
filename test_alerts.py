@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from access import AccessStore
-from alerts import Alerts, format_post, is_relevant
+from alerts import Alerts, format_post, relevant_text
 from alerts_source import parse_posts
 
 HTML = """<div class="tgme_widget_message" data-post="kpszsu/5">
@@ -18,7 +18,9 @@ class AlertsTest(unittest.IsolatedAsyncioTestCase):
     def test_parse_and_filter(self):
         [(post_id, _, text)] = parse_posts(HTML)
         self.assertEqual(post_id, 5)
-        self.assertTrue(is_relevant(text))
+        self.assertEqual(relevant_text(text), "🏍 Полтава: БпЛА")
+        self.assertEqual(relevant_text("БпЛА на Черкащину з Полтавщини.\nБпЛА на захід."), "")
+        self.assertTrue(relevant_text("БпЛА на Полтавщину, курсом на Кобеляки"))
         self.assertEqual(format_post("Полтава: БпЛА."), "Полтава: БпЛА, – ПС.")
 
     async def test_publishes_only_new_and_only_once(self):
