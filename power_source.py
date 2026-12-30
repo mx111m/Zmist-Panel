@@ -4,7 +4,7 @@ from datetime import date
 import os
 import re
 
-from playwright.async_api import TimeoutError as BrowserTimeout, async_playwright
+from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout, async_playwright
 
 SOURCE = "https://poe-energy.pages.dev/"
 QUEUES = {f"{group}.{part}" for group in range(1, 7) for part in (1, 2)}
@@ -49,7 +49,12 @@ async def schedule_photo(day: date, *, tomorrow: bool) -> SchedulePhoto | None:
     url = SOURCE + ("?tomorrow" if tomorrow else "")
     async with async_playwright() as playwright:
         channel = os.getenv("ZMIST_BROWSER_CHANNEL")
-        browser = await playwright.chromium.launch(**({"channel": channel} if channel else {}))
+        try:
+            browser = await playwright.chromium.launch(**({"channel": channel} if channel else {}))
+        except BrowserError as exc:
+            if channel or os.name != "nt" or "Executable doesn't exist" not in str(exc):
+                raise
+            browser = await playwright.chromium.launch(channel="msedge")
         try:
             page = await browser.new_page(viewport={"width": 1500, "height": 1000}, timezone_id="Europe/Kyiv")
             response = await page.goto(url, wait_until="domcontentloaded", timeout=20_000)
