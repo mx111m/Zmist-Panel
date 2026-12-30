@@ -15,6 +15,7 @@ from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import CallbackQuery, Message
 
 from access import AccessStore
+from alerts import Alerts
 from bot_settings import BotSettings
 from power import Power
 from menu import ACTION_PREFIX, HOME, MENU_PREFIX, PAGES, menu_content
@@ -24,7 +25,8 @@ class Grant(StatesGroup):
     waiting_for_account = State()
 
 
-def create_dispatcher(store: AccessStore, settings: BotSettings, power: Power | None = None) -> Dispatcher:
+def create_dispatcher(store: AccessStore, settings: BotSettings, power: Power | None = None,
+                      alerts: Alerts | None = None) -> Dispatcher:
     router = Router()
     router.message.filter(F.chat.type == "private")
 
@@ -112,6 +114,8 @@ def create_dispatcher(store: AccessStore, settings: BotSettings, power: Power | 
             return
         if power is not None and await power.menu_action(callback, message):
             return
+        if alerts is not None and await alerts.menu_action(callback, message):
+            return
         if callback.data.startswith(ACTION_PREFIX):
             await callback.answer("Поки не підключено.", show_alert=True)
             return
@@ -135,14 +139,19 @@ def create_dispatcher(store: AccessStore, settings: BotSettings, power: Power | 
 async def run(settings: BotSettings, store: AccessStore) -> None:
     primary = settings.admin_ids[0] if settings.admin_ids else None
     power = Power(store, primary, can_manage=settings.can_manage)
+    alerts = Alerts(store, power, lambda: settings.admin_ids)
     async with Bot(settings.token) as bot:
         monitor = asyncio.create_task(power.monitor(bot))
+        alerts_monitor = asyncio.create_task(alerts.monitor(bot))
         try:
-            await create_dispatcher(store, settings, power).start_polling(bot, close_bot_session=False)
+            await create_dispatcher(store, settings, power, alerts).start_polling(bot, close_bot_session=False)
         finally:
             monitor.cancel()
+            alerts_monitor.cancel()
             with suppress(asyncio.CancelledError):
                 await monitor
+            with suppress(asyncio.CancelledError):
+                await alerts_monitor
 
 
 def main() -> None:
